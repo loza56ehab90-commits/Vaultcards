@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef, useEffect } from "react";
+ import { useState, useMemo, useCallback, useRef, useEffect } from "react";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import {
   getAuth,
@@ -111,18 +111,25 @@ function useAuth() {
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
 
+  // Caches the profile we already know locally (right after register/login)
+  // so the onAuthStateChanged listener below can't race the Firestore write
+  // and briefly (or permanently) overwrite the correct name with a
+  // "Member" fallback if it reads before writeUserProfile() has committed.
+  const knownProfiles = useRef(new Map());
+
   // onAuthStateChanged fires immediately with the current session (if any)
   // and again on every sign-in/sign-out. Firebase persists the session
   // itself (localStorage under the hood) — no manual expiry logic needed.
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
-        const profile = await readUserProfile(fbUser.uid);
+        const known = knownProfiles.current.get(fbUser.uid);
+        const profile = known || (await readUserProfile(fbUser.uid));
         setUser({
           id: fbUser.uid,
           name: profile?.name || fbUser.displayName || "Member",
           email: fbUser.email,
-          createdAt: profile?.createdAt?.toDate?.()?.toISOString() || new Date().toISOString(),
+          createdAt: profile?.createdAt?.toDate?.()?.toISOString() || profile?.createdAt || new Date().toISOString(),
         });
       } else {
         setUser(null);
@@ -137,7 +144,9 @@ function useAuth() {
       const cred = await createUserWithEmailAndPassword(auth, email.toLowerCase(), password);
       await updateProfile(cred.user, { displayName: name });
       await writeUserProfile(cred.user.uid, { name, email });
-      setUser({ id: cred.user.uid, name, email: email.toLowerCase(), createdAt: new Date().toISOString() });
+      const profile = { name, email: email.toLowerCase(), createdAt: new Date().toISOString() };
+      knownProfiles.current.set(cred.user.uid, profile);
+      setUser({ id: cred.user.uid, ...profile });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: friendlyAuthError(err) };
@@ -148,12 +157,13 @@ function useAuth() {
     try {
       const cred = await signInWithEmailAndPassword(auth, email.toLowerCase(), password);
       const profile = await readUserProfile(cred.user.uid);
-      setUser({
-        id: cred.user.uid,
+      const resolved = {
         name: profile?.name || cred.user.displayName || "Member",
         email: cred.user.email,
         createdAt: profile?.createdAt?.toDate?.()?.toISOString() || new Date().toISOString(),
-      });
+      };
+      knownProfiles.current.set(cred.user.uid, resolved);
+      setUser({ id: cred.user.uid, ...resolved });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: friendlyAuthError(err) };
@@ -162,6 +172,7 @@ function useAuth() {
 
   const logout = useCallback(async () => {
     await signOut(auth);
+    knownProfiles.current.clear();
     setUser(null);
   }, []);
 
@@ -178,6 +189,9 @@ function useToast() {
     setToast({ icon, title, sub });
     timerRef.current = setTimeout(() => setToast(null), 3500);
   }, []);
+  // Clear any pending timeout on unmount so we never call setState on an
+  // unmounted component.
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   return { toast, showToast };
 }
 
@@ -185,7 +199,7 @@ function useToast() {
 
 function useCart() {
   const [cart, setCart] = useState([]);
-  const addItem = useCallback((product, value) => setCart(p => [...p, {...product, value, cartId:Date.now()}]), []);
+  const addItem = useCallback((product, value) => setCart(p => [...p, {...product, value, cartId: (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}]), []);
   const removeItem = useCallback((cartId) => setCart(p => p.filter(i => i.cartId !== cartId)), []);
   const clearCart = useCallback(() => setCart([]), []);
   const total = useMemo(() => cart.reduce((s,i) => s+i.value, 0), [cart]);
@@ -509,7 +523,7 @@ function OrderModal({ isOpen, orderContext, onClose, onSuccess }) {
   const [fields,setFields]=useState({name:"",email:"",emailConfirm:"",region:"",currency:"USD",card:"",expiry:"",cvv:""});
   const [errors,setErrors]=useState({}); const [processing,setProcessing]=useState(false); const [result,setResult]=useState(null);
   const hc=f=>e=>{let v=e.target.value;if(f==="card")v=v.replace(/\D/g,"").substring(0,16).replace(/.{1,4}/g,(m,o)=>o?" "+m:m);if(f==="expiry"){v=v.replace(/\D/g,"").substring(0,4);if(v.length>=3)v=v.slice(0,2)+"/"+v.slice(2);}if(f==="cvv")v=v.replace(/\D/g,"").substring(0,3);setFields(p=>({...p,[f]:v}));setErrors(p=>({...p,[f]:undefined}));};
-  const validate=()=>{const e={};if(!fields.name.trim()||fields.name.trim().split(" ").length<2)e.name="Enter your full name.";if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email))e.email="Valid email required.";if(fields.email!==fields.emailConfirm)e.emailConfirm="Emails don't match.";if(!fields.region)e.region="Select a region.";if(!/^\d{16}$/.test(fields.card.replace(/\s/g,"")))e.card="16-digit card required.";if(!/^\d{2}\/\d{2}$/.test(fields.expiry))e.expiry="Invalid expiry.";if(!/^\d{3}$/.test(fields.cvv))e.cvv="3-digit CVV required.";setErrors(e);return !Object.keys(e).length;};
+  const validate=()=>{const e={};if(!fields.name.trim()||fields.name.trim().split(" ").length<2)e.name="Enter your full name.";if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email))e.email="Valid email required.";if(fields.email.trim().toLowerCase()!==fields.emailConfirm.trim().toLowerCase())e.emailConfirm="Emails don't match.";if(!fields.region)e.region="Select a region.";if(!/^\d{16}$/.test(fields.card.replace(/\s/g,"")))e.card="16-digit card required.";if(!/^\d{2}\/\d{2}$/.test(fields.expiry))e.expiry="Invalid expiry.";if(!/^\d{3}$/.test(fields.cvv))e.cvv="3-digit CVV required.";setErrors(e);return !Object.keys(e).length;};
   const handleSubmit=()=>{if(!validate())return;setProcessing(true);setTimeout(()=>{setResult({code:generateCode(),orderId:generateOrderId()});setProcessing(false);onSuccess();},2200);};
   const handleClose=()=>{setFields({name:"",email:"",emailConfirm:"",region:"",currency:"USD",card:"",expiry:"",cvv:""});setErrors({});setResult(null);setProcessing(false);onClose();};
   if(!isOpen)return null;
